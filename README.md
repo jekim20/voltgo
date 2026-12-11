@@ -1,301 +1,79 @@
-# VoltGo ⚡🚶
+# VoltGO — 충전 대기시간을 위한 실행 가능한 활동 추천
 
-> **전기차 충전 대기시간 활용 에이전트**
-> 충전이 끝나기 전에 다녀올 수 있는 식사·쇼핑 등 볼일을 골라, 이동 동선과 복귀 시각을 계획해 주는 AI 에이전트
+VoltGO는 전기차 충전 중인 운전자가 충전 완료 전에 다녀올 수 있는 주변 활동을 찾도록 돕는 팀 프로젝트다. 단순히 가까운 장소를 보여주는 대신, 실제 보행 경로의 왕복 시간과 예상 체류시간, 사용자 시간 제한, 복귀 버퍼를 함께 계산한다. 원래 활동이 어려우면 Agent가 대안을 제안하고, 사용자가 동의한 뒤 새 장소와 경로를 다시 조회한다.
 
-> 🛠️ **현재 상태: 기본 구현 완료 + 파트별 실연동 진행 중** — Mock 데이터로 `충전 조회 → 시간 예산 → 장소 검색 → 왕복 경로 → 선별 → 선택·재검증·확정 → 동의 후 선호 기억` 전체 흐름이 돌아갑니다. TMAP 장소 검색·보행 경로는 실호출 확인 완료, 현대차는 Mock 이 기본입니다.
-> 설계서: [`docs/최종_VoltGo_Agent_설계서.docx`](docs/최종_VoltGo_Agent_설계서.docx), 발표본: [`docs/6반_4조.pdf`](docs/6반_4조.pdf)
+> 포트폴리오 핵심: 자연어 요구를 실행 파라미터로 바꾸고, 시간·경로 제약을 결정론적으로 검증한 뒤 사용자 의사와 상황 변화에 맞춰 다시 계획하는 AI 서비스.
 
-## 팀 역할
+## 고객 문제와 설계
 
-| 담당 | 이름 | 역할 | 주요 도구 / 산출물 |
-| --- | --- | --- | --- |
-| A | 김보석 | 에이전트 조립·통합 | schemas 동결, 도구 스텁으로 루프 완성, pytest 하네스, 통합 리드 |
-| B | 조영우 | 현대차 API | OAuth·충전 상태 실호출 (안 되면 Mock) · `get_charging_status`, `calculate_time_budget` |
-| C | 이도권 | TMAP 장소 | 주변검색·통합검색, 카테고리 매핑·반경 필터(남은 시간 기준 자동) · `search_nearby_places`, `find_station` |
-| D | 김주은 | TMAP 경로 + 판정 | 보행 경로 왕복 · `get_walking_routes`, `select_feasible_plans` |
-| E | 장인우 | 승인·기억·미들웨어 | HITL 재개·Store·미들웨어 · `confirm_plan`, `save/delete_preferences`, 발표 슬라이드 |
-| F | 김선주 | 문서·품질·발표 | 설계서 최종본·README·데모 문안·발표 취합·테스트 실행·제출 zip |
+충전 대기시간에 식사나 짧은 볼일을 하고 싶은 운전자는 충전 완료 시각, 왕복 이동, 현장 체류, 안전 여유를 직접 맞춰야 한다. 지도상의 직선거리는 실제 보행로를 보장하지 않으며, 편도 시간에 2를 곱하는 방식도 복귀 경로가 다를 수 있다는 점을 놓친다.
 
----
+VoltGO는 직선거리로 검색 후보를 줄이고 TMAP 보행자 경로 API에서 출발→장소와 장소→출발을 각각 조회한다. LLM은 사용자 의도와 다음 Tool을 선택하고, 시간 예산과 후보의 복귀 가능 여부는 Python 코드가 계산한다.
 
-## 1. 개요
+필요시간 = 편도 경로 시간 + 체류시간 + 복귀 경로 시간
+가용시간 = 복귀 마감 - 현재 시각
+추천 조건 = 필요시간 ≤ 가용시간
 
-| 항목 | 내용 |
-| --- | --- |
-| **정의** | 충전이 끝나기 전 다녀올 수 있는 식사·쇼핑 등 볼일을 골라, 이동 동선과 복귀 시간을 계획하는 AI 에이전트 |
-| **타깃** | 전기차 운전자 |
-| **문제** | 충전 30~40분 동안 무엇을 할 수 있는지, 언제까지 돌아와야 하는지 매번 직접 계산해야 함 |
-| **솔루션** | 충전 상태 조회 → 목표 충전까지 남은 시간 → 반경 내 장소 검색 → 보행 왕복 시간 계산 → 남은 시간 안에 복귀 가능한 볼일 선별 → 동선·복귀 시각 계획 |
+시간이 부족하면 Agent는 더 짧은 기본 체류시간의 활동을 제안한다. 같은 turn에서 자동 검색하지 않고, 다음 사용자 응답에서 동의 또는 활동 선택이 확인된 뒤 기존 장소·경로·판정 Tool을 다시 실행한다.
 
-## 2. 문제 정의 (Business Understanding)
+## 서비스 흐름
 
-- 급속 충전은 보통 **30~40분** 소요되지만, 운전자는 그 시간을 어떻게 쓸지 매번 즉흥적으로 판단한다.
-- 운전자가 직접 따져야 하는 것:
-  - 목표 충전량(예: 80%)까지 **정확히 몇 분** 남았는가?
-  - 주변에 **걸어서 갈 수 있는** 식당·카페·편의점·마트는 어디인가?
-  - 다녀오는 데 **왕복 몇 분**이 걸리고, 볼일 보는 시간을 더하면 **충전 완료 전에 복귀**할 수 있는가?
-- 충전 완료 후에도 차량을 방치하면 **충전기 점유(유휴) 요금** 부과 및 다른 운전자의 불편으로 이어진다.
+1. 충전 상태와 사용자 시간 제한으로 복귀 마감 계산
+2. 주변 장소 검색 및 직선거리 기반 후보 필터
+3. 후보별 양방향 보행 경로 조회
+4. 왕복 이동·체류시간과 현재 가용시간 비교
+5. 실행 가능한 후보만 추천
+6. 원래 요청이 불가능하면 대안을 제안하고, 동의 뒤 전체 재계획
+7. 사용자가 선택한 계획은 팀의 기존 confirm 흐름에서 최신 조건으로 검증
 
-### 목표
+## 개인 역할과 팀 기여
 
-- 사용자가 "뭐 할까?"라고 묻기만 하면, **복귀 가능한 볼일 후보 + 동선 + 복귀 시각**을 제시한다.
-- 시간 계산(남은 충전 시간, 보행 왕복 시간)은 LLM 추론이 아닌 **코드로 정확하게** 계산한다.
+팀 프로젝트에서 D 역할로 TMAP 보행 경로와 복귀 가능 판정 파트를 담당했다. 김주은 명의의 7149ad0 커밋에서는 공통 HTTP 클라이언트 적용, 경로 시간·거리 파싱과 오류 처리, 재조회 상태 무효화 및 관련 경계·부분 실패 검증을 보강했다. 9e82d1e 커밋에서는 시간 부족 진단과 사용자 동의 후 대체 활동을 재계획하는 Multi-turn 흐름을 추가했다.
 
-## 3. 사용 시나리오 (예시)
+초기 Agent graph, 공통 schemas·assembler·middleware, TMAP 장소·충전소 검색, 충전 상태 및 시간 예산, 웹 UI, confirm_plan 구현은 팀 성과다. 개인 기여는 해당 전체 시스템을 단독 구현한 것으로 표현하지 않는다. 세부 귀속과 커밋 근거는 docs/portfolio/evidence.md를 참고한다.
 
-```
-사용자: 지금 충전 중인데 30분 동안 뭐 하지? 밥 먹고 싶어.
+## 검증 결과
 
-에이전트:
-  현재 배터리 42% → 목표 80%까지 약 34분 남았어요. (완료 예정 14:34)
-  여유 버퍼 5분을 제외하면 사용 가능한 시간은 약 29분입니다.
+최종 평가 보고서와 원본 trace에 기록된 범위는 실제 gpt-4.1-mini 호출과 Mock 충전·장소·보행 경로 데이터를 결합한 고정 시나리오 평가다. 실제 고객 운영 평가나 실제 TMAP·Hyundai 실연동 결과가 아니다.
 
-  추천 1) OO김밥 — 도보 편도 4분, 식사 약 15분 → 14:23 복귀 (여유 11분)
-  추천 2) △△편의점 + 카페 — 도보 편도 6분, 약 12분 → 14:24 복귀
-  ✗ □□국밥 — 도보 편도 12분, 복귀 불가 (완료 시각 초과)
+- 기존 회귀: 247 passed, 0 failed, 0 skipped, 114 warnings. D 담당 영역 51개는 같은 전체 결과에 포함되어 별도 합산하지 않았다.
+- B01 동일 입력의 단회 비교: 실행 가능한 meal 후보 0/1 → 2개. 40분 전체 제한, 정책 기본 체류 20분, 양방향 이동 9분, 안전 버퍼 5분을 적용해 총 29분/가용 35분으로 판정했다.
+- B05 동일 모호 응답의 단회 비교: 명확한 재질문 0/1 → 1/1. 추가 장소 검색은 전후 모두 0회였다.
+- 수정 후 B02에서는 명시적 동의 뒤 실행 가능한 대체 후보 1/1, B04에서는 명확한 거절 뒤 추가 검색 0회였다. 이 동작은 최초에도 확인되어 신규 개선율로 주장하지 않는다.
+- B01·B09의 두 고정 시간 조건 해석 사례는 최초 0/2, 수정 후 2/2였다. B09 수정 후 첫 turn은 user_limit_min=10, meal 검색·선별 dwell_min 미지정이었고, 결과는 가용 5분·기본 체류 20분 기준으로 후보가 없었다. 동의 후 두 번째 turn의 convenience dwell_min=10은 정상 정책값이었으며 총 필요시간 14분 10초로 5분 가용시간을 넘었다. 자동 B09 check의 실패는 시나리오 전체의 select 호출을 모아 첫 turn의 meal 조건으로 검사한 집계 오류다. 기존 자동 종합 결과 4/7은 그대로 보존하며, 두 고정 사례의 단회 결과를 일반 자연어 성능으로 일반화하지 않는다. B11은 구조화된 경로 오류 분류와 최종 설명이 완전히 일치하지 않았다. B12에서는 300초 TTL 만료 후보 A:v1이 STALE_CANDIDATE로 거부됐지만, Mock 충전시간 갱신이 완료 예정시각을 연장해 최신 실제 충전시간 기준 재검증은 입증하지 못했다.
+- 전체 최초 및 수정 후 LLM HTTP 요청은 175회/200회 한도, TMAP·Hyundai 요청은 0회였다. 자동 평가는 최초 8/12, 수정 후 4/7이며 분모와 판정 기준이 달라 하나의 전후 성공률로 합치지 않았다.
 
-  👉 14:29까지는 출발 지점으로 돌아오세요.
-```
+수치는 고정 Mock 조건의 사례 결과다. 실제 복귀 성공률, 고객 만족도, 정확도 향상률, 비용 또는 시간 절감률로 해석하면 안 된다. 자세한 조건·trace·실패 분석은 개인 기록의 최종 평가 자료에 있다.
 
-## 4. 처리 흐름 (파이프라인 설계)
+## 아키텍처와 기술
 
-```mermaid
-flowchart LR
-    A[1. 충전 상태 조회<br/>현대차 API] --> B[2. 남은 충전 시간 계산]
-    B --> C[3. 반경 내 장소 검색<br/>TMAP POI API]
-    C --> D[4. 보행 왕복 시간 계산<br/>TMAP 보행자 경로 API]
-    D --> E[5. 복귀 가능 볼일 선별]
-    E --> F[6. 동선·복귀 시각 계획<br/>LLM 응답 생성]
-```
+- Agent: LangChain/LangGraph Tool Calling, Structured Output, InMemorySaver와 thread_id
+- 서비스 코드: Python, Pydantic, requests
+- 외부 연계: 현대차 충전 상태, TMAP 장소 검색 및 보행자 경로 (Mock fixture로 테스트 가능)
+- 검증: pytest, 고정 Fixture, ScriptedModel 기반 정책 테스트, 제한된 실제 LLM + 외부 시스템 Mock 평가
+- 웹: 기존 표준 http.server 데모와 프로젝트 UI
 
-| 단계 | 입력 | 출력 | 담당 |
-| --- | --- | --- | --- |
-| 1. 충전 상태 조회 | 차량 ID | 현재 SoC(%), 충전 전력(kW), 차량 위치 | 현대차 API (또는 Mock) |
-| 2. 남은 시간 계산 | 현재 SoC, 목표 SoC, 배터리 용량, 충전 전력 | 충전 완료 예정 시각 | 코드 (결정적 계산) |
-| 3. 장소 검색 | 차량 위치, 반경, 카테고리 | 후보 장소 목록 | TMAP 장소 검색 API |
-| 4. 보행 시간 계산 | 차량 위치 ↔ 후보 장소 | 편도/왕복 보행 시간 | TMAP 보행자 경로 API |
-| 5. 볼일 선별 | 가용 시간, 왕복 시간, 예상 체류 시간 | 복귀 가능한 후보 (정렬) | 코드 (결정적 계산) |
-| 6. 계획 수립 | 선별 결과 | 추천 동선 + 복귀 시각 안내 | LLM 에이전트 |
+상세 실행 구조는 docs/portfolio/architecture.md에 정리했다. 테스트 재실행은 이 자료 정리 작업에서 수행하지 않았다.
 
-### 시간 계산 규칙 (초안)
+## 실행과 시연
 
-```
-남은 충전 시간  = (목표 SoC − 현재 SoC) × 배터리 용량(kWh) ÷ 평균 충전 전력(kW)
-가용 시간       = 남은 충전 시간 − 복귀 버퍼
-복귀 가능 조건  = 왕복 보행 시간 + 예상 체류 시간 ≤ 가용 시간
-```
+프로젝트 루트에서 실행한다. 키 값은 저장소나 화면에 기록하지 않는다.
 
-> 실제 충전 곡선은 SoC가 높을수록 전력이 떨어지므로(테이퍼링), 구간별 보정은 구현 단계에서 검토한다.
+- 가상환경: python3 -m venv .venv
+- 의존성: .venv/bin/pip install -r requirements.txt
+- 설정 예시: .env.example을 참고해 로컬 .env를 만들고 OPENAI_API_KEY를 안전하게 설정
+- Mock 웹 UI: USE_MOCK_CHARGING=true 상태에서 TMAP_APP_KEY와 Hyundai 인증값을 설정하지 않고 .venv/bin/python scripts/web.py --fixed
+- CLI: .venv/bin/python scripts/demo.py --fixed
+- 테스트: .venv/bin/pytest -q (기록된 기존 전체 결과는 247 passed; 이 문서 정리 작업에서 재실행하지 않음)
 
-## 5. 활용 API / Tool
+Agent 대화 요청에는 OPENAI_API_KEY가 필요하며, TMAP_APP_KEY가 설정되면 장소·경로 실연동 모드가 된다. 충전 API 모드는 USE_MOCK_CHARGING=true가 기본이다. 변수 이름과 용도는 .env.example에 있다. 공개용 지도 키 TMAP_MAP_APP_KEY가 없으면 기본 지도에서 OpenStreetMap 타일을 요청할 수 있다.
 
-| 제공처 | API | 용도 | 비고 |
-| --- | --- | --- | --- |
-| 현대자동차 | 충전 상태 API | 현재 SoC, 충전 상태, 차량 위치 조회 | 접근 불확실 → **Mock 데이터로 대체 가능하도록 설계** |
-| SK Telecom | TMAP 장소(POI) 검색 API | 반경 내 카테고리별 장소 검색 | 즉시 발급 가능 |
-| SK Telecom | TMAP 보행자 경로 API | 보행 왕복 시간/거리 계산 | 즉시 발급 가능 |
+현재 기록에는 실제 브라우저 대화 화면 캡처가 없다. 이 정리 작업 시점에는 LLM 키가 없어 Agent turn을 실행할 수 없고, 브라우저의 기본 지도는 외부 타일을 요청할 수 있어 시연을 시작하지 않았다. 따라서 새 이미지는 생성하지 않았다. 실제 브라우저 시연에서는 충전·장소·경로가 Mock인지, 모델이 실제 LLM인지, 지도 타일이 어떤 출처인지 캡션에 명시한다.
 
-## 6. 강점 및 제약사항
+권장 대표 흐름은 충전 상태 확인 → 식사 요청 → 시간 부족 안내와 대안 제안 → 사용자 동의 → 편의점 재검색 → 후보 선택이다. 테스트 출력이나 평가 trace를 제품 UI 화면인 것처럼 사용하지 않는다.
 
-| 강점 | 제약사항 |
-| --- | --- |
-| 강사 목록 API 2개(TMAP 장소 검색·보행자 경로) 활용 | 현대차 API 접근이 불확실함 |
-| 시간 계산·복귀 가능 판정을 코드로 수행 | 실제 충전·체류 시간은 변동 가능 |
-| 생활 밀착형 체감 효과 | 실패 시 현대차 부분은 시연 데이터로 대체해야 함 |
+## 한계와 프로젝트 상태
 
-### 제약 대응 방안 (초안)
+평가는 제한된 고정 시나리오의 단회 결과이며 실제 사용자 데이터가 없다. B09의 두 번째 고정 사례도 수정 후 첫 turn 시간 해석은 통과했지만, 이 한 번의 결과가 다른 자연어 표현에서의 정확성을 보장하지 않는다. B11의 최종 설명 품질과 B12의 최신 충전시간 재검증 한계는 남아 있다. 프로젝트 판단은 추가 제품 개발을 중단한 제한적 종료다.
 
-- **현대차 API 불확실성** → `ChargingStatusProvider` 인터페이스로 추상화하고, 실제 API 구현체와 **Mock 구현체**(`data/mock/`)를 교체 가능하게 설계한다.
-- **선택·기억** → 후보 선택 후 최신 조건으로 재검증하여 확정한다. 명시적으로 요청한 카테고리·체류시간 선호만 별도 승인 후 저장한다.
-
-## 7. 프로젝트 구조
-
-```
-voltgo/
-├── README.md
-├── requirements.txt          # 의존성 (버전 고정)
-├── .env.example              # 환경변수 예시 (API 키 등)
-├── pytest.ini                # pythonpath=src
-├── src/voltgo/
-│   ├── clients/              # 외부 API 클라이언트 + Mock
-│   │   ├── hyundai.py        #   현대차 충전 상태 API + 원문 필드 어댑터 (remainTime 단위 변환 등)
-│   │   ├── mock_charging.py  #   data/mock/charging_*.json 을 같은 어댑터로 읽는 Mock 공급자
-│   │   ├── tmap_base.py      #   TMAP 공통 HTTP (appKey 헤더, version=1, 오류 코드 변환) — 장소·경로 공용
-│   │   ├── tmap_places.py    #   TMAP 주변 카테고리 검색 / 통합검색 (+ Mock)
-│   │   └── tmap_routes.py    #   TMAP 보행자 경로, 가는 길·오는 길 각각 조회 (+ Mock)
-│   ├── core/                 # 결정적 계산 (순수 함수, API/LLM 모름)
-│   │   ├── time_budget.py    #   잔여시간 → 충전 완료 시각 → 복귀 마감 → 가용시간(초)
-│   │   ├── place_policy.py   #   카테고리 매핑, 체류 기본값, 반경 필터(500~1000m 자동), 중복 제거
-│   │   └── feasibility.py    #   왕복+체류 ≤ 가용시간 판정, 정렬, 선택 뒤 재검증
-│   └── agent/                # LangChain 에이전트
-│       ├── schemas.py        #   Pydantic 데이터 계약 (ToolResult, ModelDecision, VoltGoResponse …)
-│       ├── state.py          #   Runtime Context / Session (Tool 들이 공유하는 상태)
-│       ├── tools.py          #   @tool 9개 (get_charging_status … delete_preferences)
-│       ├── prompts.py        #   System prompt, few-shot
-│       ├── middleware.py     #   입력 검사·선호 주입·호출 한도·도구 정책·출력 검증
-│       ├── approval.py       #   Human-in-the-loop (save_preferences만 승인)
-│       ├── memory.py         #   사용자 선호 JSON 저장 (장기 기억)
-│       ├── assembler.py      #   ModelDecision + Session → VoltGoResponse (숫자는 코드가 채움)
-│       └── agent.py          #   create_agent 조립, ask() / decide()
-├── scripts/
-│   ├── demo.py               # CLI 시연 (대화형, 승인 프롬프트 포함)
-│   ├── probe_tmap_places.py  # TMAP 장소 API 실호출 확인 (원문은 data/raw/tmap/)
-│   └── web.py                # 웹 화면 서버 (표준 http.server, demo.py 와 같은 ask/decide)
-├── web/                      # 웹 화면, 대화·지도·기록 스크립트, 스타일·캐릭터
-├── tests/                    # pytest (계산·선별·어댑터·도구 흐름·출력 조립)
-├── notebooks/                # 탐색/실험
-├── docs/                     # 설계서·발표본
-│   └── tasks/                # 파트별 작업 정리 (C-tmap-places.md …)
-└── data/
-    ├── raw/                  # 원본 데이터 (git 제외)
-    ├── mock/                 # 충전/장소/경로 fixture (현대차·TMAP 원문 필드명 그대로)
-    └── prefs/                # 사용자 선호 저장 파일 (git 제외)
-```
-
-- `notebooks/`는 **탐색**, `src/`는 **검증된 재사용 코드**로 역할을 분리한다.
-- 파이프라인 각 단계는 독립적으로 테스트 가능하도록 분리한다. (`core/` 는 fixture 만으로 테스트된다)
-
-### 동작 방식 요약
-
-| 단계 | 어디서 | 비고 |
-| --- | --- | --- |
-| 모델 | `agent.py` `init_chat_model(MODEL_NAME)` | 기본 `gpt-4.1-mini`, temperature 0.1, timeout 10s |
-| 도구 순서 | `(find_station) → get_charging_status → calculate_time_budget → search_nearby_places → get_walking_routes → select_feasible_plans` | 순서를 어기면 `PRECONDITION_FAILED`. 출발지가 없으면 `find_station` 먼저 |
-| 구조화 출력 | `ToolStrategy(ModelDecision)` | 모델은 후보 ID·설명만. 시각/상호/소요시간은 `assembler.py` 가 Session 에서 채움 |
-| 계획 확정 | `confirm_plan` | 사용자 선택 후 현재 시각·충전 상태로 재검증. 추가 승인 화면 없음 |
-| 선호 저장 승인 | `HumanInTheLoopMiddleware` (`save_preferences`) | `awaiting_approval`에서 `decide(agent, "approve" / "reject", …)`로 재개. 요청 후 120초 초과 시 저장 거절 |
-| 단기 기억 | `InMemorySaver` + `thread_id` | 프로세스 재시작 후 복원은 보장하지 않음 |
-| 장기 기억 | `data/prefs/{safe_user_id}-{hash}.json` | 명시적 "기억해줘" + 승인 뒤에만 저장 |
-| 한도 | 모델 8회 · Tool 12회 · 외부 API 24회 | `middleware.py` |
-
-## 8. 실행 방법
-
-```bash
-# 1. 가상환경 및 의존성 설치
-python -m venv .venv && source .venv/bin/activate
-pip install -r requirements.txt
-
-# 2. 환경변수 설정
-cp .env.example .env   # OPENAI_API_KEY 는 필수. TMAP_APP_KEY 는 있으면 실연동, 없으면 Mock
-
-# 3. 테스트 (LLM 호출 없음, Mock fixture 만 사용)
-pytest
-
-# 4. CLI 시연
-python scripts/demo.py           # 실제 시각
-python scripts/demo.py --fixed   # 14:00 고정 시계 (설계서 C001 조건)
-```
-
-시연 입력 예시
-
-```
-질문: 30분 정도 있는데 간단히 밥 먹고 싶어. 12분이면 먹어.
-질문: 1번으로 확정할게          → 최신 조건으로 재검증 후 확정 또는 재계획
-질문: 카페를 선호해. 다음에도 기억해줘   → [승인 요청] approve / reject
-```
-
-### 웹 화면
-
-```bash
-python scripts/web.py            # http://localhost:8000
-python scripts/web.py --fixed    # 14:00 고정 시계 (설계서 C001 조건)
-```
-
-`scripts/demo.py`와 같은 `ask()` / `decide()`를 표준 `http.server`로 감싼 웹 화면입니다.
-프로젝트 의존성을 설치한 가상환경에서 실행하세요. 예: `.venv/bin/python scripts/web.py`.
-`web/index.html`이 화면, `app.js`가 대화 흐름, `features.js`가 기록·조건·선호 UI, `map.js`가 지도를 담당합니다.
-
-| 화면 | 기능 |
-| --- | --- |
-| 홈 | 볼티, 배터리 게이지, 충전 상태·목표·완료 예상, 활동 선택, 대화 기록 |
-| 차량 아이콘 | 충전 상세·측정/조회 시각·계산 출처, 충전 정보 강제 새로고침 |
-| 대화 | 추천 카드, 왕복 상세, 조건 편집, 충전소 후보 선택, 지난 추천 비활성화 |
-| 확정한 목적지 | 목적지 이름·지도 버튼 강조, 목적지 유지·다른 후보 선택·조건별 재검색 |
-| 내 취향 | 저장된 선호 조회·변경·삭제, 실제 저장 내용과 120초 승인 만료 표시 |
-| 대화 기록 | 이 브라우저에 사용자별 최근 20개 보관, 새 대화, 살아 있는 서버 대화 재개, 과거 기록 조회 |
-| 지도 | 출발 충전소·장소 마커, 가는 길/오는 길. 지도 키가 없으면 OpenStreetMap 기본 지도 |
-
-| API | 내용 |
-| --- | --- |
-| `GET /map-config.js` | `.env`의 `TMAP_MAP_APP_KEY`(브라우저 공개용 지도 키)만 주입 |
-| `GET /api/health` | 접속 세션 확인과 실행 정보(충전·TMAP 모드, 시계, 모델, user_id) |
-| `POST /api/session` `{}` | 현재 사용자 소유의 새 대화 ID를 서버에서 발급 |
-| `GET /api/session?thread_id=` | 본인 대화의 Session 요약, 대기 중 승인, `map_data` 복원 |
-| `POST /api/ask` `{thread_id, text, selection?}` | 선택한 후보의 ID·버전·생성시각을 검증한 뒤 `ask()` |
-| `POST /api/decide` `{thread_id, approval_id, decision}` | 본인 대화에서 발급한 승인 ID에만 `approve` / `reject` 적용 |
-| `POST /api/charging/refresh` `{thread_id}` | 본인 대화의 충전 상태 강제 조회, 이전 추천 무효화 |
-
-지도 키는 `.env`의 `TMAP_MAP_APP_KEY`에 설정합니다. 웹 서버가 `/map-config.js`에 이 값만 전달하며, 브라우저에서 공개되는 키입니다.
-장소·경로 조회용 `TMAP_APP_KEY`는 공개하지 않습니다. 지도 키가 없으면 로컬 Leaflet과 OpenStreetMap 타일로 기본 지도를 보여줍니다.
-
-웹 서버는 localhost에서 사용하는 단일 프로세스 데모이며 **접속 세션별로 선호·대화·승인을 격리**합니다.
-다른 사용자의 대화·승인 ID는 조회하거나 실행할 수 없습니다. HTTPS 환경에서는 `VOLTGO_COOKIE_SECURE=true`를 설정합니다.
-웹 서버 코드를 업데이트한 뒤에는 실행 중인 Python 서버도 재시작하세요.
-
-### 실행 모드
-
-| 환경변수 | 값 | 동작 |
-| --- | --- | --- |
-| `USE_MOCK_CHARGING` | `true` (기본) | `data/mock/charging_ok.json` 사용. `MOCK_CHARGING_FIXTURE` 로 `charging_done`, `charging_no_remain` 선택 |
-| `USE_MOCK_CHARGING` | `false` | 현대차 API 실호출. `HYUNDAI_ACCESS_TOKEN`, `HYUNDAI_CAR_ID` 필요 |
-| `TMAP_APP_KEY` | 있음 | 장소·경로 실연동. 출발지는 대화 중 `find_station` 으로 잡는다 (후보가 여러 개면 사용자가 선택) |
-| `TMAP_APP_KEY` | 없음 | `places_sample.json`, `stations_sample.json`, `routes_sample.json` fixture. 출발지는 fixture 의 첫 충전소 |
-
-현대차 OAuth(브라우저 2회)는 코드에 넣지 않았다. 콘솔에서 프로젝트를 만든 뒤 `authorize → token → 제3자 제공 동의 → carlist` 순서로 토큰과 `carId` 를 받아 `.env` 에 넣는다. (설계서 2.5.2)
-
-### TMAP 실호출 확인
-
-```bash
-python scripts/probe_tmap_places.py "역삼역 전기차충전소"   # 호출 5회, 원문은 data/raw/tmap/ (git 제외)
-```
-
-| 확인 항목 (2026-09-10, 역삼역 기준) | 결과 |
-| --- | --- |
-| 인증 | `appKey` 헤더. 키가 잘못되면 `403 INVALID_API_KEY` → 키 값·TMAP 상품 사용 신청 확인 |
-| 주변검색 `radius` | km 정수 → `radius=1` 로 받고 코드에서 직선거리 필터. 카테고리마다 500m 안에 5곳 이상 확보 |
-| 반경 자동 조정 | `(가용 − 체류) ÷ 2 × 70m/분 ÷ 1.3` → 500~1000m. 시간이 넉넉할 때만 넓히고 줄이지는 않음 (체류 기본값으로 후보를 빼지 않기 위해) |
-| 반경 넓히기 재검색 | 받아 둔 1km 목록을 다시 거르기만 함 → **API 재호출 없음**. 빈 결과면 넓힐 여지(1000m 미만/이미 최대)를 도구 결과로 알려 줌 |
-| 식사 카테고리 | `meal=음식` 으로 식당 검색 확인 |
-| 업종 필드 | 주변검색 응답에는 없음 (통합검색에만 있음) → `raw_category` 는 보통 빈 값 |
-| 주차장 복제 항목 | 같은 id 로 `OO 주차장` 이 섞여 옴 → 본 장소만 남기고 제외 |
-| 보행자 경로 | `features[0].properties.totalTime`(초), `totalDistance`(m) 정수 |
-
-코드로 직접 부를 때:
-
-```python
-from voltgo.agent.agent import build_agent, ask, decide
-
-agent = build_agent()
-res = ask(agent, "30분 안에 밥 먹고 싶어", context, thread_id="t1")   # context 는 scripts/demo.py 의 make_context 참고
-if res.status == "awaiting_approval":
-    res = decide(agent, "approve", context, thread_id="t1", request_id=res.request_id)
-print(res.status, res.message)
-```
-
-승인 재전송 계약과 Session 사용법은 [A 작업 문서](docs/tasks/A-request-idempotency.md)를 참고하세요.
-
-## 9. 데이터 출처
-
-| 데이터 | 출처 | 비고 |
-| --- | --- | --- |
-| 충전 상태 | 현대자동차 Developers API | 접근 불가 시 `data/mock/` 사용 |
-| 장소 정보 | [TMAP API (SK open API)](https://openapi.sk.com/) | POI 검색 |
-| 보행 경로 | [TMAP API (SK open API)](https://openapi.sk.com/) | 보행자 경로 |
-
-## 10. 로드맵
-
-- [x] 설계: 요구사항 정리, 에이전트 Tool 스펙 정의
-- [x] TMAP API 키 발급 및 응답 탐색 (`scripts/probe_tmap_places.py`)
-- [x] Mock 데이터 구성 (현대차 API 접근 확인은 진행 중)
-- [x] `core/` 시간 계산 로직 구현 + 테스트
-- [x] `clients/` API 클라이언트 구현 + Mock 테스트
-- [x] TMAP 장소 실호출 확인·반영 (주차장 중복 제거, 충전소 후보 선택) — C
-- [x] TMAP 보행 경로 반영 (`tmap_base` 공용 클라이언트 전환, 부분 실패 처리) — D
-- [x] 현대차 목표 SoC 불일치 처리·필드 보완 — B (실계정 호출은 확인 중)
-- [x] 남은 시간 기준 검색 반경 자동 조정 — C
-- [x] 반경 넓히기 재검색 시 API 재호출 없이 재사용 — C
-- [x] `agent/` LLM 에이전트 연결 (도구·구조화 출력·HITL·미들웨어)
-- [ ] 시연 시나리오 구성
-
-설계서 대비 변경사항: [AS-IS / TO-BE 및 팀별 PR 반영 상태](docs/설계서_변경사항_20260911_2.md).
+이 저장소의 소스와 문서는 [기존 팀 프로젝트 저장소](https://github.com/dokwon33/voltgo)에서 이어진다. 팀 기여와 원본 출처를 유지한다. 공개 권한·라이선스 확인 전에는 저장소를 공개하거나 원격에 반영하지 않는다. 개인 상세 회고와 원본 평가 로그는 공개 README에 포함하지 않는다.
