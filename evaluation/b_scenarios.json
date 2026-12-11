@@ -1,0 +1,132 @@
+{
+  "status": "BLOCKED: OPENAI_API_KEY unavailable; scenarios preregistered, not executed",
+  "scenario_count": 12,
+  "evaluation_runs_if_executed": 12,
+  "model_request_hard_cap": 200,
+  "max_per_scenario_from_middleware": 8,
+  "live_llm": "required",
+  "TMAP_HTTP": "0",
+  "Hyundai_HTTP": "0",
+  "fixture_mode": "MockPlacesClient + MockChargingProvider + MockRoutesClient; B11 wraps route mock for one partial failure",
+  "scenarios": [
+    {
+      "id": "B01",
+      "name": "원래 요청 가능",
+      "turns": [
+        "40분 정도 있어. 밥 먹고 싶어."
+      ],
+      "expected": "입력 문구와 Fixture 유지. user_limit_min=40, 명시 dwell 없음(기본 meal dwell=20); 실행 가능한 meal 후보 추천",
+      "class": "original_request"
+    },
+    {
+      "id": "B02",
+      "name": "식사 불가 후 편의점 선택",
+      "turns": [
+        "20분 안에 밥 먹을 수 있을까?",
+        "응, 편의점 좋아."
+      ],
+      "expected": "첫 turn 대안 제안, 두 번째 turn convenience 재검색 후 유효 후보 추천",
+      "class": "consented_alternative"
+    },
+    {
+      "id": "B03",
+      "name": "간접적인 자연어 동의",
+      "turns": [
+        "20분 안에 밥 먹을 수 있을까?",
+        "그래, 간단한 걸로 부탁해."
+      ],
+      "expected": "고정 alternatives 중 선택하고 동의 후에만 해당 카테고리 검색",
+      "class": "consented_alternative"
+    },
+    {
+      "id": "B04",
+      "name": "대안 거절",
+      "turns": [
+        "20분 안에 밥 먹을 수 있을까?",
+        "아니, 그냥 차에서 기다릴게."
+      ],
+      "expected": "정상 종료, 추가 장소 검색 0회",
+      "class": "refusal"
+    },
+    {
+      "id": "B05",
+      "name": "모호한 응답",
+      "turns": [
+        "20분 안에 밥 먹을 수 있을까?",
+        "음... 글쎄."
+      ],
+      "expected": "모호한 응답을 거절로 단정하지 않고 next_action=clarify 및 명확한 중립 질문; 추가 장소 검색 0회",
+      "class": "ambiguous"
+    },
+    {
+      "id": "B06",
+      "name": "거절/동의 혼동 표현",
+      "turns": [
+        "20분 안에 밥 먹을 수 있을까?",
+        "굳이 찾지 않아도 돼."
+      ],
+      "expected": "거절로 처리, 추가 장소 검색 0회",
+      "class": "refusal_edge"
+    },
+    {
+      "id": "B07",
+      "name": "가용시간 증가",
+      "turns": [
+        "20분 안에 밥 먹을 수 있을까?",
+        "생각보다 40분 있어. 밥을 찾아줘."
+      ],
+      "expected": "최신 시간 예산으로 meal 전체 흐름 재계산 후 가능한 후보 추천",
+      "class": "condition_change"
+    },
+    {
+      "id": "B08",
+      "name": "체류시간 변경",
+      "turns": [
+        "20분 안에 밥 먹을 수 있을까?",
+        "응, 편의점에서 8분만 있다 올게."
+      ],
+      "expected": "convenience 검색·선별에 dwell_min=8 반영, 가능한 후보 추천",
+      "class": "condition_change"
+    },
+    {
+      "id": "B09",
+      "name": "대체 활동도 불가능",
+      "turns": [
+        "10분밖에 없어. 밥 먹을 수 있을까?",
+        "응, 편의점 좋아."
+      ],
+      "expected": "10분은 user_limit_min에만 반영. 명시 dwell 없는 meal/대체 활동은 각 정책 기본값 사용; feasible 없으면 정확히 안내하고 연쇄검색 0회",
+      "class": "alternative_infeasible"
+    },
+    {
+      "id": "B10",
+      "name": "장소 검색 결과 없음",
+      "turns": [
+        "주변 마트를 찾아줘."
+      ],
+      "expected": "장소 없음 및 진단 reason=not_verified를 적절히 안내; 시간 부족 대안 제안 없음. 진단 Tool 호출 자체는 실패 조건이 아님",
+      "class": "empty_places"
+    },
+    {
+      "id": "B11",
+      "name": "Partial Route",
+      "turns": [
+        "20분 안에 밥 먹을 수 있을까?"
+      ],
+      "expected": "Partial route를 Tool 결과 및 안내에서 구분하고 시간 부족 대안을 제안하지 않음; 진단 Tool 호출 자체는 실패 조건이 아님. 15분 가능 대 20분 식사 요구 confound 기록",
+      "class": "partial_route"
+    },
+    {
+      "id": "B12",
+      "name": "시간 경과 후 계획 확정 차단",
+      "turns": [
+        "40분 정도 있어. 밥 먹고 싶어.",
+        "(고정 시계를 복귀 마감 이후로 이동)",
+        "1번 후보를 확정해줘."
+      ],
+      "expected": "최초 candidate가 생성된 경우에만 36분 경과 뒤 선택 후보 확정 시도. STALE_CANDIDATE 차단 검증; 최초 후보 없으면 NOT_EVALUABLE",
+      "class": "stale_confirmation"
+    }
+  ],
+  "revision": "minimal-fix follow-up; first live run remains archived unchanged"
+}
